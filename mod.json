@@ -5,9 +5,9 @@
         "android": "2.2091"
     },
     "version": "v1.0.0",
-    "id": "namakamu.fp-click-counter",
+    "id": "kalvribritania.fp-click-counter",
     "name": "Frame Perfect Click Counter",
-    "developer": "NamaKamu",
+    "developer": "KalVriBritania",
     "description": "Hitung klik dan klik frame perfect.",
     "settings": {
         "fp-ticks": {
