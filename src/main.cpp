@@ -1,6 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
-#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/utils/string.hpp>
 #include <unordered_set>
 
@@ -64,16 +64,15 @@ class $modify(CounterPlayLayer, PlayLayer) {
     }
 };
 
-class $modify(GJBaseGameLayer) {
-    void handleButton(bool down, int button, bool isPlayer1) {
-        GJBaseGameLayer::handleButton(down, button, isPlayer1);
-
-        // Hanya hitung tekanan tombol lompat saat main level
+class $modify(PlayerObject) {
+    bool pushButton(PlayerButton button) {
+        bool result = PlayerObject::pushButton(button);
         auto play = PlayLayer::get();
-        if (!down || button != 1 || !play) return;
-        if (static_cast<GJBaseGameLayer*>(play) != this) return;
-        if (play->m_player1 && play->m_player1->m_isDead) return;
-
-        static_cast<CounterPlayLayer*>(play)->addClick(m_gameState.m_currentProgress);
+        if (play && play->m_player1 == this && !m_isDead
+            && button == PlayerButton::Jump) {
+            static_cast<CounterPlayLayer*>(play)->addClick(
+                play->m_gameState.m_currentProgress);
+        }
+        return result;
     }
 };
