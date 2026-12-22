@@ -71,7 +71,7 @@ class $modify(PlayerObject) {
         if (play && play->m_player1 == this && !m_isDead
             && button == PlayerButton::Jump) {
             static_cast<CounterPlayLayer*>(play)->addClick(
-                play->m_gameState.m_currentProgress);
+                play->m_gameState.m_currentProgress / 2);
         }
         return result;
     }
