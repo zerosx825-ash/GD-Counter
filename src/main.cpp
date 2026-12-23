@@ -8,7 +8,7 @@ using namespace geode::prelude;
 namespace probe {
     struct Input { int tick; bool down; };
     const Input macro[] = { {162, true}, {170, false}, {428, true}, {447, false}, {505, true}, {538, false}, {588, true}, {640, false}, {893, true}, {912, false}, {1300, true}, {1318, false}, {1457, true}, {1468, false}, {1640, true}, {1653, false}, {1733, true} };
-    constexpr int clicks = 5, cap = 12;
+    constexpr int clicks = 2, cap = 60;
 
     bool active = false, restart = false;
     int click = 0, offset = 0, early = 0, late = 0, phase = 0; // 0 asal, 1 awal, 2 lewat, 3 siap
