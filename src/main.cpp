@@ -1,5 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
 #include <bit>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -204,6 +205,28 @@ namespace probe {
     }
 }
 
+namespace probe {
+    // Pilih .gdr2 dari telefon, salin ke folder mod ikut nama level
+    void upload() {
+        async::spawn(
+            file::pick(file::PickMode::OpenFile, file::FilePickOptions {}),
+            [](Result<std::optional<std::filesystem::path>> result) {
+                if (result.isErr()) return note("Gagal buka pemilih fail");
+                auto picked = result.unwrap();
+                if (!picked) return;  // dibatalkan
+                auto play = PlayLayer::get();
+                if (!play) return;
+                auto data = utils::file::readBinary(*picked);
+                if (!data) return note("Fail tak boleh dibaca");
+                auto bytes = data.unwrap();
+                if (parseGdr2(bytes).size() < 2) return note("Bukan macro .gdr2 yang sah");
+                if (!utils::file::writeBinary(path(play), bytes)) return note("Gagal simpan");
+                setMode(play, Mode::Off);
+                note("Macro dimuat naik");
+            });
+    }
+}
+
 class MacroPopup : public geode::Popup {
     bool init() {
         if (!Popup::init(280.f, 190.f)) return false;
@@ -228,7 +251,8 @@ class MacroPopup : public geode::Popup {
             if (probe::mode == Mode::Record) probe::save(p);
             else probe::note("Record dulu");
         });
-        add("Delete Macro", 0.f, -65.f, [](PlayLayer*) {
+        add("Upload", -65.f, -65.f, [](PlayLayer*) { probe::upload(); });
+        add("Delete Macro", 65.f, -65.f, [](PlayLayer*) {
             createQuickPopup("Delete", "Padam macro level ni?", "Batal", "Padam", [](auto, bool yes) {
                 auto play = PlayLayer::get();
                 if (!yes || !play) return;
