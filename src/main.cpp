@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/utils/file.hpp>
 #include <Geode/utils/async.hpp>
+#include <asp/fs.hpp>
 #include <bit>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -151,7 +152,7 @@ namespace probe {
 namespace probe {
     void note(std::string const& text) { Notification::create(text)->show(); }
 
-    std::filesystem::path path(PlayLayer* play) {
+    auto path(PlayLayer* play) {  // Geode v6: asp::fs::Path
         return Mod::get()->getConfigDir() / (std::string(play->m_level->m_levelName) + ".gdr2");
     }
 
@@ -210,7 +211,7 @@ namespace probe {
     void upload() {
         async::spawn(
             file::pick(file::PickMode::OpenFile, file::FilePickOptions {}),
-            [](Result<std::optional<std::filesystem::path>> result) {
+            [](auto result) {
                 if (result.isErr()) return note("Gagal buka pemilih fail");
                 auto picked = result.unwrap();
                 if (!picked) return;  // dibatalkan
@@ -256,8 +257,7 @@ class MacroPopup : public geode::Popup {
             createQuickPopup("Delete", "Padam macro level ni?", "Batal", "Padam", [](auto, bool yes) {
                 auto play = PlayLayer::get();
                 if (!yes || !play) return;
-                std::error_code ec;
-                bool removed = std::filesystem::remove(probe::path(play), ec);
+                bool removed = asp::fs::removeFile(probe::path(play)).isOk();
                 probe::setMode(play, probe::Mode::Off);
                 probe::note(removed ? "Macro dipadam" : "Tiada macro");
             });
