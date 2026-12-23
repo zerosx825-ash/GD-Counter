@@ -17,6 +17,12 @@ namespace probe {
     int tight = 0, perfect = 0;
     CCLabelBMFont* label = nullptr;
 
+    // checkpoint automatik, 2 saat (480 tick) sebelum klik diuji
+    Ref<CheckpointObject> cp = nullptr;
+    size_t cpNext = 0;
+    int cpClick = -1;
+    bool noCp = false, verify = false;
+
     size_t target() { return click * 2; }               // indeks tekan yang diuji
     int endTick() {  // hidup 3 klik lagi = lulus
         size_t i = target() + 6;
@@ -28,6 +34,17 @@ namespace probe {
     }
     int maxOffset() {  // tak boleh lepasi masa lepas klik sendiri
         return std::min(cap, macro[target() + 1].tick - 1 - macro[target()].tick);
+    }
+
+    int cpTick() {  // mesti masa butang tengah dilepas
+        int t = macro[target()].tick - 480;
+        for (size_t i = std::size(macro); i-- > 0;) {
+            if (macro[i].tick <= t) {
+                if (!macro[i].down) break;
+                t = macro[i].tick - 1;
+            }
+        }
+        return t;
     }
 
     void show() {
@@ -46,6 +63,7 @@ namespace probe {
             if (window == 1) perfect++;
         }
         early = late = offset = phase = 0;
+        noCp = verify = false;
         if (++click == clicks) phase = 3;
     }
 
@@ -58,7 +76,15 @@ namespace probe {
     void finish(bool passed) {
         restart = true;
         if (phase == 0) {
-            if (!passed) {
+            if (!passed && cp && !noCp) {  // checkpoint tak tepat: uji klik ni dari 0%
+                cp = nullptr;
+                noCp = true;
+                verify = false;
+            }
+            else if (passed && verify) {  // sahkan sekali lagi dari checkpoint baru
+                verify = false;
+            }
+            else if (!passed) {
                 phase = 3;
                 results += "Gagal: macro asal mati";
             }
@@ -94,6 +120,10 @@ class $modify(PlayLayer) {
         probe::tight = probe::perfect = 0;
         probe::next = 0;
         probe::label = nullptr;
+        probe::cp = nullptr;
+        probe::cpNext = 0;
+        probe::cpClick = -1;
+        probe::noCp = probe::verify = false;
         if (!probe::active) return;
 
         probe::label = CCLabelBMFont::create("Menguji...", "bigFont.fnt");
@@ -101,17 +131,23 @@ class $modify(PlayLayer) {
         probe::label->setPosition({ 5.f, CCDirector::get()->getWinSize().height - 5.f });
         probe::label->setScale(0.35f);
         m_uiLayer->addChild(probe::label);
+        probe::restart = true;  // hidupkan practice pada frame pertama
     }
 
     void resetLevel() {
+        if (probe::active) {
+            m_checkpointArray->removeAllObjects();
+            if (probe::cp) m_checkpointArray->addObject(probe::cp);
+        }
         PlayLayer::resetLevel();
-        probe::next = 0;
+        probe::next = probe::cp ? probe::cpNext : 0;
     }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         if (probe::active && probe::restart) {
             probe::restart = false;
+            if (!m_isPracticeMode) this->togglePracticeMode(true);
             this->resetLevel();
         }
     }
@@ -119,6 +155,7 @@ class $modify(PlayLayer) {
     void onQuit() {
         probe::active = false;
         probe::label = nullptr;
+        probe::cp = nullptr;
         PlayLayer::onQuit();
     }
 };
@@ -131,6 +168,14 @@ class $modify(GJBaseGameLayer) {
 
         if (run) {
             int tick = m_gameState.m_currentProgress / 2;
+            int at0 = probe::cpTick();
+            if (probe::phase == 0 && !probe::noCp && probe::cpClick != probe::click
+                && at0 > 0 && tick >= at0) {
+                probe::cp = play->createCheckpoint();
+                probe::cpNext = probe::next;
+                probe::cpClick = probe::click;
+                probe::verify = true;
+            }
             while (probe::next < std::size(probe::macro)) {
                 auto input = probe::macro[probe::next];
                 int at = input.tick + (probe::next == probe::target() ? probe::offset : 0);
