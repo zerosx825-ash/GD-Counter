@@ -3,6 +3,7 @@
 #include <bit>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
 
 using namespace geode::prelude;
 
@@ -71,7 +72,9 @@ namespace probe {
         return out;
     }
 
-    bool active = false, restart = false;
+    enum class Mode { Off, Record, Playback, Test };
+    Mode mode = Mode::Off;
+    bool restart = false;
     int click = 0, offset = 0, early = 0, late = 0, phase = 0; // 0 asal, 1 awal, 2 lewat, 3 siap
     size_t next = 0;
     std::string results;          // senarai klik ketat (bawah cap)
@@ -144,65 +147,198 @@ namespace probe {
     }
 }
 
+namespace probe {
+    void note(std::string const& text) { Notification::create(text)->show(); }
+
+    std::filesystem::path path(PlayLayer* play) {
+        return Mod::get()->getConfigDir() / (std::string(play->m_level->m_levelName) + ".gdr2");
+    }
+
+    void load(PlayLayer* play) {
+        auto data = utils::file::readBinary(path(play));
+        macro.clear();
+        if (data) macro = parseGdr2(data.unwrap());
+        clicks = macro.size() / 2;
+    }
+
+    void save(PlayLayer* play) {
+        if (macro.empty()) return note("Tiada input untuk disimpan");
+        std::vector<uint8_t> d = { 'G', 'D', 'R' };
+        auto num = [&](uint64_t v) {
+            do { d.push_back((v & 127) | (v > 127 ? 128 : 0)); v >>= 7; } while (v);
+        };
+        auto raw = [&](uint64_t v, int bytes) {
+            for (int i = bytes - 1; i >= 0; i--) d.push_back(v >> (i * 8));
+        };
+        num(2); num(0); num(0); num(0);  // versi, tag, author, description
+        raw(std::bit_cast<uint32_t>(macro.back().tick / 240.f), 4);
+        num(22091);
+        raw(std::bit_cast<uint64_t>(240.0), 8);
+        num(0); num(0); d.push_back(0); d.push_back(0);  // seed, coins, ldm, platformer
+        num(0); num(1); num(0); num(0); num(0); num(0);  // bot, level, extension, deaths
+        num(macro.size()); num(macro.size());
+        int last = 0;
+        for (auto const& in : macro) {
+            num((uint64_t(in.tick - last) << 1) | in.down);
+            last = in.tick;
+        }
+        note(utils::file::writeBinary(path(play), d) ? "Macro disimpan" : "Gagal simpan");
+    }
+
+    void setMode(PlayLayer* play, Mode m) {
+        if (m == Mode::Test && play->m_isPracticeMode) return note("Keluar practice mode dulu");
+        if (m == Mode::Playback || m == Mode::Test) {
+            load(play);
+            if (!clicks) return note("Tiada macro untuk level ni");
+        }
+        if (m == Mode::Record) macro.clear();
+        mode = m;
+        click = offset = early = late = phase = tight = perfect = 0;
+        results.clear();
+        next = 0;
+        restart = true;
+        if (label) label->setString(
+            m == Mode::Record ? "REC" : m == Mode::Playback ? "PLAY" :
+            m == Mode::Test ? "Menguji..." : "");
+        note("Tutup menu dan resume");
+    }
+}
+
+class MacroPopup : public geode::Popup {
+    bool init() {
+        if (!Popup::init(280.f, 190.f)) return false;
+        this->setTitle("Macro");
+
+        auto add = [this](char const* text, float x, float y, auto action) {
+            auto button = CCMenuItemExt::createSpriteExtra(
+                ButtonSprite::create(text), [action](auto) {
+                    if (auto play = PlayLayer::get()) action(play);
+                });
+            button->setScale(0.75f);
+            button->m_baseScale = 0.75f;
+            m_buttonMenu->addChildAtPosition(button, Anchor::Center, { x, y });
+        };
+        using probe::Mode;
+        add("Record", -65.f, 40.f, [](PlayLayer* p) { probe::setMode(p, Mode::Record); });
+        add("Playback", 65.f, 40.f, [](PlayLayer* p) { probe::setMode(p, Mode::Playback); });
+        add("Uji Frame", -65.f, 5.f, [](PlayLayer* p) { probe::setMode(p, Mode::Test); });
+        add("Off", 65.f, 5.f, [](PlayLayer* p) { probe::setMode(p, Mode::Off); });
+        add("Create New", -65.f, -30.f, [](PlayLayer* p) { probe::setMode(p, Mode::Record); });
+        add("Save", 65.f, -30.f, [](PlayLayer* p) {
+            if (probe::mode == Mode::Record) probe::save(p);
+            else probe::note("Record dulu");
+        });
+        add("Delete Macro", 0.f, -65.f, [](PlayLayer*) {
+            createQuickPopup("Delete", "Padam macro level ni?", "Batal", "Padam", [](auto, bool yes) {
+                auto play = PlayLayer::get();
+                if (!yes || !play) return;
+                std::error_code ec;
+                bool removed = std::filesystem::remove(probe::path(play), ec);
+                probe::setMode(play, probe::Mode::Off);
+                probe::note(removed ? "Macro dipadam" : "Tiada macro");
+            });
+        });
+        return true;
+    }
+
+public:
+    static MacroPopup* create() {
+        auto popup = new MacroPopup();
+        if (popup->init()) {
+            popup->autorelease();
+            return popup;
+        }
+        delete popup;
+        return nullptr;
+    }
+};
+
+class $modify(PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        if (!PlayLayer::get()) return;
+        auto menu = CCMenu::create();
+        auto button = CCMenuItemExt::createSpriteExtra(
+            ButtonSprite::create("Macro"), [](auto) { MacroPopup::create()->show(); });
+        button->setScale(0.6f);
+        button->m_baseScale = 0.6f;
+        menu->addChild(button);
+        menu->setPosition({ 40.f, CCDirector::get()->getWinSize().height * 0.4f });
+        this->addChild(menu, 10);
+    }
+};
+
 class $modify(PlayLayer) {
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
-
-        auto file = std::string(m_level->m_levelName) + ".gdr2";
-        auto data = utils::file::readBinary(Mod::get()->getConfigDir() / file);
-        probe::macro.clear();
-        if (data) probe::macro = probe::parseGdr2(data.unwrap());
-        probe::clicks = probe::macro.size() / 2;
-        probe::active = probe::clicks > 0;
+        probe::mode = probe::Mode::Off;
         probe::restart = false;
-        probe::click = probe::offset = probe::early = probe::late = probe::phase = 0;
-        probe::results.clear();
-        probe::tight = probe::perfect = 0;
+        probe::macro.clear();
         probe::next = 0;
-        probe::label = nullptr;
-        auto hint = probe::active ? std::string("Menguji...") : "Tiada macro: " + file;
-        probe::label = CCLabelBMFont::create(hint.c_str(), "bigFont.fnt");
+
+        probe::label = CCLabelBMFont::create("", "bigFont.fnt");
         probe::label->setAnchorPoint({ 0.f, 1.f });
         probe::label->setPosition({ 5.f, CCDirector::get()->getWinSize().height - 5.f });
         probe::label->setScale(0.35f);
         m_uiLayer->addChild(probe::label);
-        if (!probe::active) {  // tunjuk 3 saat sahaja
-            probe::label->runAction(CCSequence::create(
-                CCDelayTime::create(3.f), CCFadeOut::create(1.f), nullptr));
-        }
     }
 
     void resetLevel() {
         PlayLayer::resetLevel();
+        int tick = m_gameState.m_currentProgress / 2;
+        if (probe::mode == probe::Mode::Record) {  // buang input selepas titik respawn
+            auto& m = probe::macro;
+            while (!m.empty() && m.back().tick >= tick) m.pop_back();
+            if (!m.empty() && m.back().down) m.push_back({ tick, false });
+        }
         probe::next = 0;
+        while (probe::next < probe::macro.size() && probe::macro[probe::next].tick < tick) probe::next++;
     }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
-        if (probe::active && probe::restart) {
+        if (probe::restart) {
             probe::restart = false;
             this->resetLevel();
         }
     }
 
+    void levelComplete() {
+        if (probe::mode == probe::Mode::Record) probe::save(this);
+        PlayLayer::levelComplete();
+    }
+
     void onQuit() {
-        probe::active = false;
+        probe::mode = probe::Mode::Off;
         probe::label = nullptr;
         PlayLayer::onQuit();
     }
 };
 
 class $modify(GJBaseGameLayer) {
-    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+    void handleButton(bool down, int button, bool isPlayer1) {
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
         auto play = PlayLayer::get();
-        bool run = probe::active && probe::phase < 3 && !probe::restart
-            && play && static_cast<GJBaseGameLayer*>(play) == this;
+        if (probe::mode != probe::Mode::Record || probe::restart || button != 1
+            || !play || static_cast<GJBaseGameLayer*>(play) != this) return;
+        auto& m = probe::macro;
+        if (down != (!m.empty() && m.back().down)) {
+            m.push_back({ int(m_gameState.m_currentProgress / 2), down });
+        }
+    }
 
-        if (run) {
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        using probe::Mode;
+        auto play = PlayLayer::get();
+        bool mine = play && static_cast<GJBaseGameLayer*>(play) == this && !probe::restart;
+        bool testing = mine && probe::mode == Mode::Test && probe::phase < 3;
+
+        if (testing || (mine && probe::mode == Mode::Playback)) {
             int tick = m_gameState.m_currentProgress / 2;
-            while (probe::next < std::size(probe::macro)) {
+            while (probe::next < probe::macro.size()) {
                 auto input = probe::macro[probe::next];
-                int at = input.tick + (probe::next == probe::target() ? probe::offset : 0);
+                int at = input.tick +
+                    (testing && probe::next == probe::target() ? probe::offset : 0);
                 if (tick < at) break;
                 probe::next++;
                 this->handleButton(input.down, 1, true);
@@ -211,7 +347,7 @@ class $modify(GJBaseGameLayer) {
 
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
 
-        if (run && m_player1) {
+        if (testing && m_player1) {
             if (m_player1->m_isDead) probe::finish(false);
             else if (m_gameState.m_currentProgress / 2 >= probe::endTick()) probe::finish(true);
         }
