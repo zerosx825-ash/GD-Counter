@@ -76,7 +76,118 @@ namespace probe {
 
     enum class Mode { Off, Record, Playback, Test };
     Mode mode = Mode::Off;
+    // .gdr lama ialah MessagePack: tukar jadi teks JSON
+    bool packToJson(std::vector<uint8_t> const& d, size_t& p, std::string& out, int depth = 0) {
+        if (p >= d.size() || depth > 16) return false;
+        uint8_t t = d[p++];
+        uint64_t n = 0;
+        auto take = [&](int bytes) {
+            if (size_t(bytes) > d.size() - p) return false;
+            for (n = 0; bytes > 0; bytes--) n = (n << 8) | d[p++];
+            return true;
+        };
+        auto text = [&](uint64_t len) {
+            if (len > d.size() - p) return false;
+            out += '"';
+            for (; len > 0; len--) {
+                char c = d[p++];
+                if (c == '"' || c == '\\') out += '\\';
+                out += (static_cast<unsigned char>(c) < 32) ? ' ' : c;
+            }
+            out += '"';
+            return true;
+        };
+        auto list = [&](uint64_t count, bool map) {
+            out += map ? '{' : '[';
+            for (uint64_t i = 0; i < count; i++) {
+                if (i) out += ',';
+                if (map) {
+                    if (!packToJson(d, p, out, depth + 1)) return false;
+                    out += ':';
+                }
+                if (!packToJson(d, p, out, depth + 1)) return false;
+            }
+            out += map ? '}' : ']';
+            return true;
+        };
+        if (t < 0x80) out += std::to_string(t);
+        else if (t >= 0xe0) out += std::to_string(int8_t(t));
+        else if (t < 0x90) return list(t & 15, true);
+        else if (t < 0xa0) return list(t & 15, false);
+        else if (t < 0xc0) return text(t & 31);
+        else if (t == 0xc0) out += "null";
+        else if (t == 0xc2) out += "false";
+        else if (t == 0xc3) out += "true";
+        else if (t >= 0xc4 && t <= 0xc6) {  // data binari, tak diperlukan
+            if (!take(1 << (t - 0xc4)) || n > d.size() - p) return false;
+            p += n;
+            out += "null";
+        }
+        else if (t == 0xca) {
+            if (!take(4)) return false;
+            out += std::to_string(std::bit_cast<float>(uint32_t(n)));
+        }
+        else if (t == 0xcb) {
+            if (!take(8)) return false;
+            out += std::to_string(std::bit_cast<double>(n));
+        }
+        else if (t >= 0xcc && t <= 0xcf) {
+            if (!take(1 << (t - 0xcc))) return false;
+            out += std::to_string(n);
+        }
+        else if (t >= 0xd0 && t <= 0xd3) {
+            int bytes = 1 << (t - 0xd0);
+            if (!take(bytes)) return false;
+            int shift = 64 - bytes * 8;
+            out += std::to_string(int64_t(n << shift) >> shift);
+        }
+        else if (t >= 0xd9 && t <= 0xdb) return take(1 << (t - 0xd9)) && text(n);
+        else if (t == 0xdc || t == 0xdd) return take(t == 0xdc ? 2 : 4) && list(n, false);
+        else if (t == 0xde || t == 0xdf) return take(t == 0xde ? 2 : 4) && list(n, true);
+        else return false;
+        return true;
+    }
+
+    // Baca .gdr2, .gdr atau .gdr.json
+    std::vector<Input> parseMacro(std::vector<uint8_t> const& d) {
+        if (d.size() > 3 && d[0] == 'G' && d[1] == 'D' && d[2] == 'R') return parseGdr2(d);
+        std::string text(d.begin(), d.end());
+        auto start = text.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) return {};
+        if (text[start] != '{') {
+            size_t p = 0;
+            text.clear();
+            if (!packToJson(d, p, text)) return {};
+        }
+        auto parsed = matjson::parse(text);
+        if (parsed.isErr()) return {};
+        auto root = parsed.unwrap();
+        double fps = root["framerate"].asDouble().unwrapOr(240.0);
+        if (!(fps > 0) || !root["inputs"].isArray()) return {};
+
+        std::vector<Input> groups[2];
+        for (auto const& in : root["inputs"]) {
+            auto frame = in["frame"].asInt();
+            auto down = in["down"].asBool();
+            if (!frame || !down || in["btn"].asInt().unwrapOr(1) != 1) continue;
+            auto& g = groups[in["2p"].asBool().unwrapOr(false) ? 1 : 0];
+            bool value = down.unwrap();
+            if (value != (!g.empty() && g.back().down)) {
+                g.push_back({ int(frame.unwrap() * 240.0 / fps + 0.5), value });
+            }
+        }
+        auto out = groups[1].size() > groups[0].size() ? groups[1] : groups[0];
+        if (!out.empty() && out.back().down) out.push_back({ out.back().tick + 100, false });
+        return out;
+    }
+
     bool restart = false;
+
+    // Uji Cepat: checkpoint practice sebelum klik yang diuji
+    bool fast = false, ours = false, marking = false;
+    bool hasCp = false, noCp = false, verify = false, dropCp = false;
+    size_t cpNext = 0;
+    int cpClick = -1;
     int click = 0, offset = 0, early = 0, late = 0, phase = 0; // 0 asal, 1 awal, 2 lewat, 3 siap
     size_t next = 0;
     std::string results;          // senarai klik ketat (bawah cap)
@@ -96,6 +207,17 @@ namespace probe {
         return std::min(cap, macro[target() + 1].tick - 1 - macro[target()].tick);
     }
 
+    int cpTick() {  // 2 saat sebelum klik, masa butang dilepas
+        int t = macro[target()].tick - 480;
+        for (size_t i = macro.size(); i-- > 0;) {
+            if (macro[i].tick <= t) {
+                if (!macro[i].down) break;
+                t = macro[i].tick - 1;
+            }
+        }
+        return t;
+    }
+
     void show() {
         if (!label) return;
         auto text = fmt::format("Siap {}/{}\nFP: {}\nBawah {}: {}\n", click, clicks, perfect, cap, tight);
@@ -112,6 +234,7 @@ namespace probe {
             if (window == 1) perfect++;
         }
         early = late = offset = phase = 0;
+        noCp = verify = false;
         if (++click == clicks) phase = 3;
     }
 
@@ -123,7 +246,12 @@ namespace probe {
 
     void finish(bool passed) {
         restart = true;
-        if (phase == 0) {
+        if (phase == 0 && fast && !passed && hasCp && !noCp) {  // checkpoint tak tepat
+            dropCp = noCp = true;
+            verify = false;
+        }
+        else if (phase == 0 && passed && verify) verify = false;  // sahkan dari checkpoint
+        else if (phase == 0) {
             if (!passed) {
                 phase = 3;
                 results += "Gagal: macro asal mati";
@@ -159,7 +287,7 @@ namespace probe {
     void load(PlayLayer* play) {
         auto data = utils::file::readBinary(path(play));
         macro.clear();
-        if (data) macro = parseGdr2(data.unwrap());
+        if (data) macro = parseMacro(data.unwrap());
         clicks = macro.size() / 2;
     }
 
@@ -187,14 +315,24 @@ namespace probe {
         note(utils::file::writeBinary(path(play), d) ? "Macro disimpan" : "Gagal simpan");
     }
 
-    void setMode(PlayLayer* play, Mode m) {
-        if (m == Mode::Test && play->m_isPracticeMode) return note("Keluar practice mode dulu");
+    void clearCp(PlayLayer* play) {
+        while (play->m_checkpointArray->count() > 0) play->removeCheckpoint(false);
+        hasCp = false;
+    }
+
+    void setMode(PlayLayer* play, Mode m, bool quick = false) {
+        if (m == Mode::Test && play->m_isPracticeMode && !ours) return note("Keluar practice mode dulu");
         if (m == Mode::Playback || m == Mode::Test) {
             load(play);
             if (!clicks) return note("Tiada macro untuk level ni");
         }
         if (m == Mode::Record) macro.clear();
         mode = m;
+        fast = quick;
+        noCp = verify = dropCp = false;
+        cpNext = 0;
+        cpClick = -1;
+        if (ours || fast) clearCp(play);
         click = offset = early = late = phase = tight = perfect = 0;
         results.clear();
         next = 0;
@@ -220,7 +358,7 @@ namespace probe {
                 auto data = utils::file::readBinary(*picked);
                 if (!data) return note("Fail tak boleh dibaca");
                 auto bytes = data.unwrap();
-                if (parseGdr2(bytes).size() < 2) return note("Bukan macro .gdr2 yang sah");
+                if (parseMacro(bytes).size() < 2) return note("Format macro tak disokong");
                 if (!utils::file::writeBinary(path(play), bytes)) return note("Gagal simpan");
                 setMode(play, Mode::Off);
                 note("Macro dimuat naik");
@@ -230,7 +368,7 @@ namespace probe {
 
 class MacroPopup : public geode::Popup {
     bool init() {
-        if (!Popup::init(280.f, 190.f)) return false;
+        if (!Popup::init(280.f, 250.f)) return false;
         this->setTitle("Macro");
 
         auto add = [this](char const* text, float x, float y, auto action) {
@@ -252,6 +390,7 @@ class MacroPopup : public geode::Popup {
             if (probe::mode == Mode::Record) probe::save(p);
             else probe::note("Record dulu");
         });
+        add("Uji Cepat", 0.f, -100.f, [](PlayLayer* p) { probe::setMode(p, Mode::Test, true); });
         add("Upload", -65.f, -65.f, [](PlayLayer*) { probe::upload(); });
         add("Delete Macro", 65.f, -65.f, [](PlayLayer*) {
             createQuickPopup("Delete", "Padam macro level ni?", "Batal", "Padam", [](auto, bool yes) {
@@ -297,6 +436,7 @@ class $modify(PlayLayer) {
         PlayLayer::setupHasCompleted();
         probe::mode = probe::Mode::Off;
         probe::restart = false;
+        probe::fast = probe::ours = probe::hasCp = probe::dropCp = false;
         probe::macro.clear();
         probe::next = 0;
 
@@ -316,6 +456,10 @@ class $modify(PlayLayer) {
             if (!m.empty() && m.back().down) m.push_back({ tick, false });
         }
         probe::next = 0;
+        if (probe::mode == probe::Mode::Test && probe::fast) {
+            probe::next = probe::hasCp ? probe::cpNext : 0;
+            return;
+        }
         while (probe::next < probe::macro.size() && probe::macro[probe::next].tick < tick) probe::next++;
     }
 
@@ -323,8 +467,27 @@ class $modify(PlayLayer) {
         PlayLayer::postUpdate(dt);
         if (probe::restart) {
             probe::restart = false;
+            bool quick = probe::mode == probe::Mode::Test && probe::fast;
+            if (quick && !m_isPracticeMode) {
+                probe::ours = true;
+                this->togglePracticeMode(true);
+            }
+            else if (!quick && probe::ours) {
+                probe::clearCp(this);
+                probe::ours = false;
+                this->togglePracticeMode(false);
+            }
+            if (probe::dropCp) {
+                probe::clearCp(this);
+                probe::dropCp = false;
+            }
             this->resetLevel();
         }
+    }
+
+    void markCheckpoint() {  // semasa Uji Cepat, hanya mod yang letak checkpoint
+        if (probe::mode == probe::Mode::Test && probe::fast && !probe::marking) return;
+        PlayLayer::markCheckpoint();
     }
 
     void levelComplete() {
@@ -346,34 +509,4 @@ class $modify(GJBaseGameLayer) {
         if (probe::mode != probe::Mode::Record || probe::restart || button != 1
             || !play || static_cast<GJBaseGameLayer*>(play) != this) return;
         auto& m = probe::macro;
-        if (down != (!m.empty() && m.back().down)) {
-            m.push_back({ int(m_gameState.m_currentProgress / 2), down });
-        }
-    }
-
-    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        using probe::Mode;
-        auto play = PlayLayer::get();
-        bool mine = play && static_cast<GJBaseGameLayer*>(play) == this && !probe::restart;
-        bool testing = mine && probe::mode == Mode::Test && probe::phase < 3;
-
-        if (testing || (mine && probe::mode == Mode::Playback)) {
-            int tick = m_gameState.m_currentProgress / 2;
-            while (probe::next < probe::macro.size()) {
-                auto input = probe::macro[probe::next];
-                int at = input.tick +
-                    (testing && probe::next == probe::target() ? probe::offset : 0);
-                if (tick < at) break;
-                probe::next++;
-                this->handleButton(input.down, 1, true);
-            }
-        }
-
-        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-
-        if (testing && m_player1) {
-            if (m_player1->m_isDead) probe::finish(false);
-            else if (m_gameState.m_currentProgress / 2 >= probe::endTick()) probe::finish(true);
-        }
-    }
-};
+        if (down != (!m.empty() && m.back().
